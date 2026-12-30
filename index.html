@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Импульсы ММВБ — аномальные бары и новости</title>
+<meta name="description" content="Аномальные часовые бары акций ММВБ: стрелки на графике, процент изменения и сопоставленные новости из Telegram.">
+<style>
+  :root{
+    --bg:#131722; --panel:#1e222d; --panel2:#242836; --line:#2a2e39;
+    --text:#d1d4dc; --muted:#787b86; --green:#26a69a; --red:#ef5350;
+    --accent:#2962ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:16px/1.5 "PT Sans",Arial,sans-serif}
+  header{padding:18px 20px 8px;border-bottom:1px solid var(--line)}
+  h1{font-size:20px;margin:0 0 4px;letter-spacing:.3px}
+  .sub{color:var(--muted);font-size:13px}
+  .wrap{display:grid;grid-template-columns:minmax(320px,600px) minmax(280px,1fr);
+        gap:16px;padding:16px 20px 40px;max-width:1100px;margin:0 auto}
+  @media (max-width:860px){.wrap{grid-template-columns:1fr}}
+  .controls{display:flex;gap:10px;align-items:center;margin:10px 0 8px;flex-wrap:wrap}
+  select,button{background:var(--panel2);color:var(--text);border:1px solid var(--line);
+        border-radius:6px;padding:8px 10px;font:inherit;font-size:14px}
+  select:focus,button:focus{outline:2px solid var(--accent)}
+  #chart-box{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+        padding:10px;max-width:600px}
+  #chart{width:100%;max-width:560px;height:330px;margin:0 auto}
+  .hint{color:var(--muted);font-size:13px;margin-top:8px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+        padding:14px 16px;min-height:200px}
+  .panel h2{font-size:16px;margin:0 0 10px}
+  .imp-item{padding:8px 10px;border:1px solid var(--line);border-radius:6px;
+        margin-bottom:8px;cursor:pointer;transition:border-color .2s,background .2s}
+  .imp-item:hover,.imp-item.active{background:var(--panel2);border-color:var(--accent)}
+  .imp-ticker{font-weight:bold}
+  .up{color:var(--green)} .down{color:var(--red)}
+  .badge{font-size:12px;color:var(--muted);margin-left:6px}
+  .news{border-left:3px solid var(--accent);background:var(--panel2);
+        border-radius:0 6px 6px 0;padding:10px 12px;margin:10px 0}
+  .news .meta{color:var(--muted);font-size:13px;margin-bottom:4px}
+  .news a{color:var(--accent);text-decoration:none}
+  .news a:hover{text-decoration:underline}
+  .empty{color:var(--muted);font-size:14px}
+  .error{color:var(--red);font-size:14px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Импульсы ММВБ</h1>
+  <div class="sub">Аномальные часовые бары (ATR ≥ 2× среднего за 5 предыдущих) и сопоставленные новости ·
+    обновление раз в сутки в 00:01 МСК · <span id="generated"></span></div>
+</header>
+
+<div class="wrap">
+  <section>
+    <div class="controls">
+      <label for="ticker">Тикер:</label>
+      <select id="ticker"></select>
+      <span class="hint" id="imp-count"></span>
+    </div>
+    <div id="chart-box"><div id="chart"></div></div>
+    <div class="hint">Стрелка над баром — импульс вверх, под баром — вниз. Подпись: изменение, % за бар.
+      Кликните по бару или по списку справа — увидите сопоставленные новости.</div>
+  </section>
+
+  <aside class="panel">
+    <h2 id="panel-title">Импульсы дня</h2>
+    <div id="imp-list"></div>
+    <div id="news-list"></div>
+  </aside>
+</div>
+
+<script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+<script src="data/results.js"></script>
+<script>
+(function(){
+  "use strict";
+  var data = null, chart = null, candleSeries = null, volSeries = null;
+  var impulsesByTicker = {};
+
+  function el(id){ return document.getElementById(id); }
+  function esc(){ /* не используется: вставляем только textContent */ }
+
+
+  // Встроенный пример: работает при открытии страницы с диска (file://).
+  // На GitHub Pages всегда используется свежий data/results.json из пайплайна.
+  var SAMPLE = {
+    generated_at: "2026-12-30T00:05:00+03:00",
+    interval: "1h",
+    impulses: [
+      {ticker:"SBER", time:"2026-12-29T15:00:00", end_time:"2026-12-29T16:00:00",
+       dir:"up", pct:1.84, atr_ratio:2.6,
+       news:[{score:0.82, ts:"29.12.2026 14:52", source:"markettwits",
+              text:"Пример данных. После первого запуска пайплайна здесь появятся реальные новости, сопоставленные с импульсом.",
+              url:"https://t.me/markettwits"}]},
+      {ticker:"MGNT", time:"2026-12-29T11:00:00", end_time:"2026-12-29T12:00:00",
+       dir:"down", pct:1.12, atr_ratio:2.3, news:[]}
+    ],
+    candles: {}
+  };
+
+  // данные приходят из <script src="data/results.js"> (window.RESULTS);
+  // на Pages скрипт перезаписывается пайплайном раз в сутки
+  function load(){
+    return new Promise(function(resolve, reject){
+      if(window.RESULTS) resolve(window.RESULTS);
+      else reject(new Error("data/results.js не найден"));
+    });
+  }
+
+  function init(){
+    load().then(render).catch(function(e){
+      if(location.protocol === "file:"){
+        el("imp-list").innerHTML = "";
+        var note = document.createElement("p");
+        note.className = "empty";
+        note.textContent = "Страница открыта с диска — показан встроенный пример. На GitHub Pages здесь будут свежие данные.";
+        el("imp-list").appendChild(note);
+        render(SAMPLE);
+      } else {
+        el("imp-list").innerHTML = "";
+        var p = document.createElement("p");
+        p.className = "error";
+        p.textContent = "Не удалось загрузить данные: " + e.message + ". Проверьте, что пайплайн уже выполнялся и results.json коммитнулся в репозиторий.";
+        el("imp-list").appendChild(p);
+      }
+    });
+  }
+
+  function render(d){
+    data = d;
+    el("generated").textContent = d.generated_at ? "данные от " + d.generated_at.slice(0,16).replace("T", " ") : "";
+    (d.impulses || []).forEach(function(im){
+      (impulsesByTicker[im.ticker] = impulsesByTicker[im.ticker] || []).push(im);
+    });
+    var tickers = Object.keys(impulsesByTicker).sort();
+    var sel = el("ticker");
+    sel.innerHTML = "";
+    if(!tickers.length){
+      el("imp-count").textContent = "импульсов не найдено";
+      var p = document.createElement("p");
+      p.className = "empty";
+      p.textContent = "За последние сутки аномальных баров не найдено (или порог ATR слишком строгий).";
+      el("imp-list").appendChild(p);
+      return;
+    }
+    tickers.forEach(function(t){
+      var o = document.createElement("option");
+      o.value = t; o.textContent = t;
+      sel.appendChild(o);
+    });
+    sel.addEventListener("change", function(){ showTicker(sel.value); });
+    showTicker(tickers[0]);
+  }
+
+  function toTs(isoLocalMsk){
+    // строка вида "2026-12-29T15:00:00" — это время МСК (UTC+3)
+    return Math.floor(Date.parse(isoLocalMsk + "+03:00") / 1000);
+  }
+
+  function showTicker(t){
+    el("imp-count").textContent = impulsesByTicker[t].length + " импульсов";
+    renderImpulseList(t);
+    if(!window.LightweightCharts){
+      el("chart").textContent = "";
+      var p = document.createElement("p");
+      p.className = "error";
+      p.textContent = "Библиотека графиков не загрузилась (нет доступа к CDN). Обновите страницу или проверьте сеть.";
+      el("chart").appendChild(p);
+      return;
+    }
+    if(!chart){
+      chart = LightweightCharts.createChart(el("chart"), {
+        layout:{ background:{type:"solid", color:"#1e222d"}, textColor:"#d1d4dc" },
+        grid:{ vertLines:{color:"#2a2e39"}, horzLines:{color:"#2a2e39"} },
+        rightPriceScale:{ borderColor:"#2a2e39" },
+        timeScale:{ borderColor:"#2a2e39", timeVisible:true, secondsVisible:false },
+        crosshair:{ mode: LightweightCharts.CrosshairMode.Normal }
+      });
+      candleSeries = chart.addCandlestickSeries({
+        upColor:"#26a69a", downColor:"#ef5350", borderVisible:false,
+        wickUpColor:"#26a69a", wickDownColor:"#ef5350"
+      });
+      volSeries = chart.addHistogramSeries({
+        priceScaleId:"", priceFormat:{type:"volume"},
+        color:"#26a69a", priceLineVisible:false
+      });
+      chart.subscribeClick(onChartClick);
+    }
+    var candles = (data.candles && data.candles[t]) || [];
+    var bars = candles.map(function(c){ return { time:c.t, open:c.o, high:c.h, low:c.l, close:c.c }; });
+    var vols = candles.map(function(c){ return { time:c.t, value:c.v,
+        color: c.c >= c.o ? "#26a69a55" : "#ef535055" }; });
+    candleSeries.setData(bars);
+    volSeries.setData(vols);
+
+    var markers = impulsesByTicker[t].map(function(im){
+      return {
+        time: toTs(im.time),
+        position: im.dir === "up" ? "aboveBar" : "belowBar",
+        color: im.dir === "up" ? "#fdd835" : "#fdd835",
+        shape: im.dir === "up" ? "arrowUp" : "arrowDown",
+        text: im.pct.toFixed(2) + "% · 1h"
+      };
+    }).sort(function(a,b){ return a.time - b.time; });
+    candleSeries.setMarkers(markers);
+    chart.timeScale().fitContent();
+
+    var first = impulsesByTicker[t][0];
+    if(first) selectImpulse(first);
+  }
+
+  function renderImpulseList(t){
+    el("panel-title").textContent = "Импульсы · " + t;
+    el("news-list").innerHTML = "";
+    el("imp-list").innerHTML = "";
+    impulsesByTicker[t].forEach(function(im){
+      var div = document.createElement("div");
+      div.className = "imp-item";
+      var row = document.createElement("div");
+      var dir = document.createElement("span");
+      dir.className = im.dir === "up" ? "up" : "down";
+      dir.textContent = (im.dir === "up" ? "▲ " : "▼ ") + im.pct.toFixed(2) + "%";
+      var meta = document.createElement("span");
+      meta.className = "badge";
+      meta.textContent = im.time.slice(11,16) + " МСК · ATR " + im.atr_ratio + "×" +
+        (im.news && im.news.length ? " · новостей: " + im.news.length : "");
+      row.appendChild(dir); row.appendChild(meta);
+      div.appendChild(row);
+      div.addEventListener("click", function(){ selectImpulse(im); });
+      div._imp = im;
+      el("imp-list").appendChild(div);
+    });
+  }
+
+  function selectImpulse(im){
+    Array.prototype.forEach.call(document.querySelectorAll(".imp-item"), function(n){
+      n.classList.toggle("active", n._imp === im);
+    });
+    if(chart) chart.timeScale().setVisibleLogicalRange({
+      from: barsIndex(im) - 20, to: barsIndex(im) + 10
+    });
+    renderNews(im);
+  }
+
+  function barsIndex(im){
+    var t = toTs(im.time);
+    var candles = (data.candles && data.candles[im.ticker]) || [];
+    for(var i = 0; i < candles.length; i++){
+      if(candles[i].t >= t) return i;
+    }
+    return 0;
+  }
+
+  function renderNews(im){
+    el("news-list").innerHTML = "";
+    el("panel-title").textContent = "Импульс " + im.ticker + " · " + im.time.slice(11,16) + " МСК";
+    var head = document.createElement("div");
+    head.className = "empty";
+    head.textContent = (im.dir === "up" ? "Рост " : "Падение ") + im.pct.toFixed(2) +
+      "% за часовой бар · ATR " + im.atr_ratio + "× от среднего";
+    el("news-list").appendChild(head);
+
+    if(!im.news || !im.news.length){
+      var none = document.createElement("p");
+      none.className = "empty";
+      none.textContent = "Сопоставленных новостей нет: либо в каналах в окне ±1 час до бара ничего по этой компании не выходило, либо GigaChat не нашёл релевантных (порог 0.4).";
+      el("news-list").appendChild(none);
+      return;
+    }
+    im.news.forEach(function(n){
+      var box = document.createElement("div");
+      box.className = "news";
+      var meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = n.ts + " · " + n.source + " · релевантность " + n.score;
+      var txt = document.createElement("div");
+      txt.textContent = n.text.length > 400 ? n.text.slice(0, 400) + "…" : n.text;
+      box.appendChild(meta); box.appendChild(txt);
+      if(n.url){
+        var a = document.createElement("a");
+        a.href = n.url; a.target = "_blank"; a.rel = "noopener";
+        a.textContent = "Открыть в Telegram →";
+        box.appendChild(a);
+        box.appendChild(document.createElement("br"));
+      }
+      el("news-list").appendChild(box);
+    });
+  }
+
+  function onChartClick(param){
+    if(!param.time || !param.seriesData) return;
+    var t = el("ticker").value;
+    var found = null;
+    impulsesByTicker[t].forEach(function(im){
+      if(Math.abs(toTs(im.time) - param.time) < 1800) found = im;
+    });
+    if(found) selectImpulse(found);
+  }
+
+  window.addEventListener("resize", function(){
+    if(chart) chart.applyOptions({ width: el("chart").clientWidth });
+  });
+
+  init();
+})();
+</script>
+</body>
+</html>
